@@ -1,0 +1,84 @@
+# Emergency Route Sync - Docker Compose for Local Development
+
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: ers_postgres
+    environment:
+      POSTGRES_DB: emergency_route_sync
+      POSTGRES_USER: ers_user
+      POSTGRES_PASSWORD: ers_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ers_user -d emergency_route_sync"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mqtt-broker:
+    image: emqx/emqx:5.6
+    container_name: ers_emqx
+    environment:
+      EMQX_DASHBOARD__DEFAULT_USERNAME: "admin"
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: "public"
+      EMQX_ALLOW_ANONYMOUS: "true"
+    ports:
+      - "1883:1883"
+      - "8083:8083"
+      - "8084:8084"
+      - "18083:18083"
+    volumes:
+      - emqx_data:/opt/emqx/data
+      - emqx_log:/opt/emqx/log
+    healthcheck:
+      test: ["CMD", "emqx", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ers_backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://ers_user:ers_password@postgres:5432/emergency_route_sync
+      MQTT_BROKER_HOST: mqtt-broker
+      MQTT_BROKER_PORT: 1883
+      MQTT_USERNAME: ""
+      MQTT_PASSWORD: ""
+      LOG_LEVEL: INFO
+      ENVIRONMENT: development
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mqtt-broker:
+        condition: service_healthy
+    volumes:
+      - ./app:/app/app
+      - ./models:/app/models
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: ers_dashboard
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./dashboard:/app
+      - /app/node_modules
+    environment:
+      VITE_API_URL: http://localhost:8000
+      VITE_WS_URL: ws://localhost:8000
+
+volumes:
+  postgres_data:
+  emqx_data:
+  emqx_log:
