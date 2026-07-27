@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import paho.mqtt.client as mqtt
 
-from app.config import settings
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 

@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 
 const WS_URL = 'ws://localhost:8000/ws';
 const RECONNECT_DELAY = 3000;
+const MAX_EVENTS = 100;
 
 export function useWebSocket() {
   const [isConnected, setIsConnected] = useState(false);
@@ -10,10 +11,13 @@ export function useWebSocket() {
   const [signals, setSignals] = useState({});
   const [alerts, setAlerts] = useState([]);
   const [arbitrationDecisions, setArbitrationDecisions] = useState([]);
+  const [corridors, setCorridors] = useState([]);
   const [simTime, setSimTime] = useState(0);
   const [isRunning, setIsRunning] = useState(false);
+  const [scenarioPhase, setScenarioPhase] = useState('idle');
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
+  const eventIdRef = useRef(0);
 
   const connect = useCallback(() => {
     try {
@@ -22,12 +26,12 @@ export function useWebSocket() {
 
       ws.onopen = () => {
         setIsConnected(true);
-        console.log('[WS] Connected to backend');
+        console.log('[WS] Connected to Emergency Route Sync backend');
       };
 
       ws.onclose = () => {
         setIsConnected(false);
-        console.log('[WS] Disconnected. Reconnecting...');
+        console.log('[WS] Disconnected. Reconnecting in', RECONNECT_DELAY, 'ms...');
         reconnectTimerRef.current = setTimeout(connect, RECONNECT_DELAY);
       };
 
@@ -51,13 +55,23 @@ export function useWebSocket() {
   }, []);
 
   const handleEvent = useCallback((data) => {
-    const eventType = data.event_type;
+    // Add unique ID and receive timestamp
+    const enrichedEvent = {
+      ...data,
+      _id: `${Date.now()}-${++eventIdRef.current}`,
+      _receivedAt: Date.now(),
+    };
 
-    if (data.sim_time !== undefined) {
+    // Update simulation time
+    if (data.server_time !== undefined) {
+      setSimTime(data.server_time);
+    } else if (data.sim_time !== undefined) {
       setSimTime(data.sim_time);
     }
 
-    // Update vehicle positions
+    const eventType = data.event_type;
+
+    // Vehicle positions
     if (eventType === 'vehicle_positions' && data.vehicles) {
       setVehicles(data.vehicles);
     }
@@ -74,19 +88,49 @@ export function useWebSocket() {
       }
     }
 
-    // Arbitration decisions
-    if (eventType === 'arbitration_decision' || eventType === 'arbitration_summary') {
+    // Arbitration decisions (new backend events)
+    if (eventType === 'arbitration_decision' || eventType === 'corridor_granted' || eventType === 'corridor_delayed') {
       setArbitrationDecisions(prev => [data, ...prev].slice(0, 20));
+
+      // Also update corridors if corridor_granted
+      if (eventType === 'corridor_granted' || eventType === 'corridor_delayed') {
+        setCorridors(prev => {
+          const updated = [...prev];
+          if (eventType === 'corridor_granted' && data.granted) {
+            // Add/update granted corridors
+            data.granted.forEach(vehicleId => {
+              const idx = updated.findIndex(c => c.vehicle_id === vehicleId);
+              if (idx >= 0) {
+                updated[idx] = { ...updated[idx], status: 'GRANTED', direction: data.primary_direction };
+              } else {
+                updated.push({ vehicle_id: vehicleId, status: 'GRANTED', direction: data.primary_direction });
+              }
+            });
+          }
+          if (data.delayed) {
+            data.delayed.forEach(vehicleId => {
+              const idx = updated.findIndex(c => c.vehicle_id === vehicleId);
+              if (idx >= 0) {
+                updated[idx] = { ...updated[idx], status: 'DELAYED' };
+              } else {
+                updated.push({ vehicle_id: vehicleId, status: 'DELAYED' });
+              }
+            });
+          }
+          return updated;
+        });
+      }
     }
 
     // Alerts (spoof, crash, sos detection events)
-    if (['misbehavior_detected', 'spoof_triggered', 'crash_triggered', 'sos_triggered',
-         'ambulance_entered', 'pki_failed'].includes(eventType)) {
+    if (['misbehavior_detected', 'spoof_detected', 'crash_detected', 'sos_detected',
+         'ambulance_dispatch', 'pki_failed', 'request_created', 'arbitration_decision'].includes(eventType)) {
       const alert = {
         id: Date.now() + Math.random(),
         type: eventType,
-        data,
-        timestamp: Date.now(),
+        data: data,
+        timestamp: data.server_time || Date.now(),
+        severity: getSeverity(eventType),
       };
       setAlerts(prev => [alert, ...prev].slice(0, 10));
 
@@ -99,22 +143,44 @@ export function useWebSocket() {
     // Scenario lifecycle
     if (eventType === 'scenario_started') {
       setIsRunning(true);
-      setVehicles([]); // Clear vehicles to reset UI before new positions arrive
+      setScenarioPhase('running');
+      setVehicles([]);
       setEvents([]);
       setAlerts([]);
       setArbitrationDecisions([]);
+      setCorridors([]);
       setSimTime(0);
     } else if (eventType === 'scenario_stopped' || eventType === 'scenario_complete') {
       setIsRunning(false);
+      setScenarioPhase('idle');
+    } else if (eventType === 'phase_update') {
+      setScenarioPhase(data.phase || 'unknown');
     }
 
-    // Log all events (keep last 100)
-    setEvents(prev => [{
-      ...data,
-      _id: Date.now() + Math.random(),
-      _receivedAt: Date.now(),
-    }, ...prev].slice(0, 100));
+    // Corridors update
+    if (eventType === 'corridors_update' && data.corridors) {
+      setCorridors(data.corridors);
+    }
+
+    // Log all events (keep last MAX_EVENTS)
+    setEvents(prev => [enrichedEvent, ...prev].slice(0, MAX_EVENTS));
   }, []);
+
+  const getSeverity = (eventType) => {
+    const severityMap = {
+      'misbehavior_detected': 'critical',
+      'spoof_detected': 'critical',
+      'crash_detected': 'critical',
+      'sos_detected': 'high',
+      'ambulance_dispatch': 'high',
+      'pki_failed': 'warning',
+      'request_created': 'info',
+      'arbitration_decision': 'info',
+      'corridor_granted': 'success',
+      'corridor_delayed': 'warning',
+    };
+    return severityMap[eventType] || 'info';
+  };
 
   const sendMessage = useCallback((msg) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -142,6 +208,10 @@ export function useWebSocket() {
     sendMessage({ type: 'stop_scenario' });
   }, [sendMessage]);
 
+  const resetScenario = useCallback(() => {
+    sendMessage({ type: 'reset_scenario' });
+  }, [sendMessage]);
+
   useEffect(() => {
     connect();
     return () => {
@@ -153,17 +223,20 @@ export function useWebSocket() {
   return {
     isConnected,
     isRunning,
+    scenarioPhase,
     events,
     vehicles,
     signals,
     alerts,
     arbitrationDecisions,
+    corridors,
     simTime,
     injectCrash,
     injectSOS,
     injectSpoof,
     startScenario,
     stopScenario,
+    resetScenario,
     sendMessage,
   };
 }

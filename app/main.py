@@ -3,8 +3,9 @@ Emergency Route Sync - FastAPI Main Application
 
 Cloud backend for V2N emergency alert system.
 """
-import time
+import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -16,12 +17,18 @@ from pydantic import BaseModel
 # Local imports
 from app.core.config import settings
 from app.db.database import init_db, close_db, get_db
-from app.mqtt.client import init_mqtt, shutdown_mqtt, get_mqtt_client
+from app.mqtt.client import init_mqtt, shutdown_mqtt, get_mqtt_client, TopicRouter
 from app.services.trust_scorer import get_trust_scorer, TrustScorerInput
-from app.services.arbitration_engine import get_arbitration_engine, EmergencyRequest, PriorityTier, RequestState
+from app.services.arbitration_engine import get_arbitration_engine, EmergencyRequest, PriorityTier
 from app.services.circuit_breaker import get_circuit_breaker, TelemetrySnapshot
-from app.api.routes import router as api_router, set_dependencies
-from app.api.ws_handler import WebSocketManager, get_ws_manager
+from app.auth import require_ingest_permission, DeviceAuth
+from api.routes import router as api_router, set_dependencies
+from api.ws_handler import get_ws_manager
+
+# Agents
+from app.agents.corridor_dynamics import get_corridor_agent
+from app.agents.telematics_audit import get_telematics_audit_agent
+from app.agents.pothole_labeling import get_pothole_agent
 
 # Configure logging
 logging.basicConfig(
@@ -60,10 +67,14 @@ async def lifespan(app: FastAPI):
     arbitration_engine = get_arbitration_engine()
     circuit_breaker = get_circuit_breaker()
 
+    # Initialize agents
+    corridor_agent = get_corridor_agent()
+    telematics_agent = get_telematics_audit_agent()
+    pothole_agent = get_pothole_agent()
+
     # Set up callbacks
     def on_instant_broadcast(output):
         logger.info(f"INSTANT BROADCAST: {output.path.value} for device {output.details.get('device_id')}")
-        # Publish to MQTT
         mqtt = get_mqtt_client()
         if mqtt and mqtt.is_connected():
             device_id = output.details.get('device_id', 'unknown')
@@ -77,7 +88,6 @@ async def lifespan(app: FastAPI):
 
     def on_arbitration(output):
         logger.info(f"ARBITRATION REQUIRED: {output.path.value} for device {output.details.get('device_id')}")
-        # Add to arbitration engine
         arb = get_arbitration_engine()
         device_id = output.details.get('device_id', 'unknown')
         req = EmergencyRequest(
@@ -87,7 +97,7 @@ async def lifespan(app: FastAPI):
             timestamp=output.timestamp,
             confidence=output.final_score,
             route=["intersection_main"],
-            direction="N",  # Would come from telemetry
+            direction="N",
             eta=10.0,
         )
         req.is_sos_request = True
@@ -95,16 +105,13 @@ async def lifespan(app: FastAPI):
 
     def on_suppression(output):
         logger.warning(f"SUPPRESSED: {output.suppression_reason} for device {output.details.get('device_id')}")
-        # Apply circuit breaker penalty if needed
         cb = get_circuit_breaker()
         device_id = output.details.get('device_id')
         if device_id and output.suppression_reason and "trust" in output.suppression_reason.value.lower():
-            cb.apply_anti_troll_penalty(device_id, None)  # trust_tracker would be passed in production
+            cb.apply_anti_troll_penalty(device_id, None)
 
     def on_false_positive(device_id, event, status):
         logger.warning(f"FALSE POSITIVE: Device {device_id} - FP count: {status.get('false_positive_count_30d', 0)}")
-        # Update device status in database
-        # This would update the Device model's trust_score and status
 
     def on_device_degraded(device_id, status):
         logger.error(f"DEVICE DEGRADED: {device_id} - FP count: {status.get('false_positive_count_30d', 0)}")
@@ -119,13 +126,17 @@ async def lifespan(app: FastAPI):
     # Inject dependencies into API routes
     set_dependencies(
         scenario_runner=scenario_runner,
-        profile_store=None,  # Would be initialized with DB
-        trust_tracker=None,  # Would be initialized with DB
+        profile_store=None,
+        trust_tracker=None,
         ws_manager=ws_manager,
     )
 
+    # Start agents
+    await corridor_agent.start()
+    await telematics_agent.start()
+    await pothole_agent.start()
+
     # Start arbitration loop in background
-    import asyncio
     arbitration_task = asyncio.create_task(arbitration_loop(arbitration_engine, mqtt_client, ws_manager))
 
     logger.info("Emergency Route Sync backend started successfully")
@@ -139,6 +150,10 @@ async def lifespan(app: FastAPI):
         await arbitration_task
     except asyncio.CancelledError:
         pass
+
+    await corridor_agent.stop()
+    await telematics_agent.stop()
+    await pothole_agent.stop()
 
     shutdown_mqtt()
     await close_db()
@@ -243,7 +258,7 @@ async def websocket_endpoint(websocket: WebSocket):
         ws_manager.disconnect(websocket)
 
 
-# MQTT message ingestion endpoint (for device telemetry)
+# Telemetry ingestion endpoint
 class TelemetryIngest(BaseModel):
     device_id: str
     timestamp: float
@@ -260,11 +275,11 @@ class TelemetryIngest(BaseModel):
 
 
 @app.post("/api/v1/ingest/telemetry")
-async def ingest_telemetry(telemetry: TelemetryIngest):
+async def ingest_telemetry(telemetry: TelemetryIngest, auth: DeviceAuth = Depends(require_ingest_permission)):
     """
     Ingest telemetry from edge device.
 
-    This is the main uplink endpoint. Processes:
+    Processes:
     1. Circuit breaker check (crash flag monitoring)
     2. Trust scoring (SOS evaluation)
     3. Arbitration (if SOS/crash)
@@ -283,9 +298,9 @@ async def ingest_telemetry(telemetry: TelemetryIngest):
 
     cb_result = None
     if telemetry.model_1_crash_flag:
-        cb_result = cb.process_crash_flag(telemetry.device_id, telemetry.timestamp, ts)
+        cb_result = cb.process_crash_flag(auth.device_id, telemetry.timestamp, ts)
     else:
-        cb_result = cb.process_telemetry(telemetry.device_id, ts)
+        cb_result = cb.process_telemetry(auth.device_id, ts)
 
     # 2. Trust scoring for SOS
     score_result = None
@@ -297,7 +312,7 @@ async def ingest_telemetry(telemetry: TelemetryIngest):
             kinematic_urgency_score=telemetry.sos_features.get("kinematic_urgency_score", 0.0),
             model_1_crash_flag=telemetry.model_1_crash_flag,
             model_2_spoof_flag=telemetry.model_2_spoof_flag,
-            device_id=telemetry.device_id,
+            device_id=auth.device_id,
             device_status=telemetry.device_status,
             speed_kmh=telemetry.speed_kmh,
         )
@@ -305,11 +320,11 @@ async def ingest_telemetry(telemetry: TelemetryIngest):
 
     # 3. Return combined result
     return {
-        "device_id": telemetry.device_id,
+        "device_id": auth.device_id,
         "timestamp": telemetry.timestamp,
         "circuit_breaker": cb_result,
         "trust_score": score_result.to_dict() if score_result else None,
-        "path_a_allowed": cb.can_use_path_a(telemetry.device_id),
+        "path_a_allowed": cb.can_use_path_a(auth.device_id),
     }
 
 
@@ -344,6 +359,56 @@ async def broadcast_alert(alert: AlertBroadcast):
         raise HTTPException(500, "Failed to publish alert")
 
     return {"status": "broadcast_sent", "geohash": alert.geohash}
+
+
+# Alert resolution endpoint (hooks telematics audit)
+class AlertResolve(BaseModel):
+    event_id: str
+    resolution: str  # "resolved", "false_positive", "test"
+
+
+@app.post("/api/v1/alerts/{event_id}/resolve")
+async def resolve_alert(event_id: str, resolution: AlertResolve):
+    """Mark an alert as resolved - triggers telematics audit for crashes."""
+    if resolution.resolution in ["resolved", "false_positive"]:
+        # Trigger telematics audit for crashes
+        telematics_agent = get_telematics_audit_agent()
+        asyncio.create_task(telematics_agent.on_crash_resolved(event_id))
+
+    return {"status": "resolved", "event_id": event_id, "telematics_audit_triggered": True}
+
+
+# Agent status endpoints
+@app.get("/api/v1/agents/status")
+async def agents_status():
+    """Get status of all background agents."""
+    corridor = get_corridor_agent()
+    telematics = get_telematics_audit_agent()
+    pothole = get_pothole_agent()
+
+    return {
+        "corridor_dynamics": {
+            "running": corridor.running,
+            "interval_seconds": corridor.interval,
+        },
+        "telematics_audit": {
+            "running": telematics.running,
+            "queue_size": telematics._pending_events.qsize(),
+        },
+        "pothole_labeling": {
+            "running": pothole.running,
+            "last_run": pothole._last_run_date.isoformat() if pothole._last_run_date else None,
+            "schedule": f"daily at {pothole.schedule_hour:02d}:{pothole.schedule_minute:02d}",
+        },
+    }
+
+
+@app.post("/api/v1/agents/pothole/run-now")
+async def trigger_pothole_job():
+    """Manually trigger the pothole labeling job."""
+    pothole = get_pothole_agent()
+    asyncio.create_task(pothole.run_nightly())
+    return {"status": "triggered", "message": "Nightly job started in background"}
 
 
 if __name__ == "__main__":

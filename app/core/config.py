@@ -65,6 +65,25 @@ class Settings(BaseSettings):
     MISBEHAVIOR_DETECTOR_MODEL_PATH: str = "./models/misbehavior_detector/saved_model"
     SOS_SCORER_MODEL_PATH: str = "./models/sos_scorer/saved_model"
 
+    # Agent Settings
+    # Corridor Dynamics Agent
+    CORRIDOR_AGENT_INTERVAL_SECONDS: int = 2
+    CORRIDOR_MIN_RADIUS_M: int = 300
+    CORRIDOR_MAX_RADIUS_M: int = 3000
+
+    # Telematics Audit Agent
+    TELEMATICS_AUDIT_WINDOW_SECONDS: int = 60
+    TELEMATICS_AUDIT_SAMPLE_RATE_HZ: int = 50
+
+    # Pothole Labeling Agent
+    POTHOLE_CLUSTER_EPS_METERS: float = 10.0
+    POTHOLE_CLUSTER_MIN_POINTS: int = 3
+    POTHOLE_LOOKBACK_DAYS: int = 30
+    POTHOLE_OUTPUT_DIR: str = "./data/processed/pothole_labels"
+
+    # Hospital Webhook
+    HOSPITAL_WEBHOOK_URL: Optional[str] = None
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
@@ -74,3 +93,6 @@ class Settings(BaseSettings):
 @lru_cache()
 def get_settings() -> Settings:
     return Settings()
+
+# Export for convenience
+settings = get_settings()
