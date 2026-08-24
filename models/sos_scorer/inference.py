@@ -1,3 +1,25 @@
+"""
+DEPRECATED / NOT USED IN PRODUCTION.
+
+Superseded by app/services/trust_scorer.py (TrustScorer), which is the
+official v1 SOS Trust-Confidence Scorer: a deterministic, auditable
+weighted-formula scorer with no ML dependency and no biometric inputs.
+
+This module is kept only as a historical record of an earlier design
+iteration. It is retired for two reasons:
+1. Its feature set (heart_rate, hrv_rmssd, skin_conductance) contradicts
+   the project's privacy design, which deliberately processes only
+   kinematic and GPS telemetry and excludes biometric/health data
+   (traffic congestion itself elevates HR/EDA in ordinary drivers, which
+   would cause false positives in exactly the target environment, and
+   would pull health data into DPDP Act scope).
+2. Its LightGBM model was already bypassed at runtime (see load_model
+   below) due to thread segfaults, so it never actually scored anything
+   with ML in practice.
+
+No code in this repository imports this module. Do not wire it back in;
+extend TrustScorer instead.
+"""
 import os
 import joblib
 import numpy as np

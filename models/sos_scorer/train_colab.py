@@ -1,3 +1,10 @@
+# DEPRECATED / NOT USED IN PRODUCTION.
+# See models/sos_scorer/inference.py for why this path is retired:
+# the deterministic TrustScorer (app/services/trust_scorer.py) is the
+# official v1 SOS scorer, and this synthetic training data includes
+# biometric fields (heart_rate, hrv_rmssd, skin_conductance) that
+# contradict the project's no-biometrics privacy design. Kept for
+# historical record only; do not retrain or wire this back in.
 import os
 import numpy as np
 import pandas as pd

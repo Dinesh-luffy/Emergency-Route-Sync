@@ -2,7 +2,7 @@ import numpy as np
 from pki.message_signer import verify_signed_message
 from models.misbehavior_detector.inference import MisbehaviorDetector
 from models.crash_detector.inference import CrashDetector
-from models.sos_scorer.inference import SOSScorer
+from app.services.trust_scorer import get_trust_scorer, TrustScorerInput
 from arbitration.priority import EmergencyRequest, PriorityTier
 from arbitration.conflict_resolver import ConflictResolver
 from arbitration.aging import AgingScheduler
@@ -17,7 +17,7 @@ class RSUAgent:
         
         self.misbehavior_detector = MisbehaviorDetector()
         self.crash_detector = CrashDetector()
-        self.sos_scorer = SOSScorer()
+        self.trust_scorer = get_trust_scorer()
         
         self.conflict_resolver = ConflictResolver()
         self.aging_scheduler = AgingScheduler()
@@ -58,10 +58,20 @@ class RSUAgent:
             tier = PriorityTier.TIER_1_AMBULANCE
             confidence = 1.0
         elif payload.get('sos_active'):
-            sos_res = self.sos_scorer.score_sos(payload.get('sos_features', {}))
-            if sos_res['is_genuine']:
+            sos_features = payload.get('sos_features', {})
+            sos_input = TrustScorerInput(
+                trust_score=sos_features.get('trust_score', 0.5),
+                heading_to_hospital_deg=sos_features.get('heading_to_hospital_deg', 180.0),
+                kinematic_urgency_score=sos_features.get('kinematic_urgency_score', 0.0),
+                model_1_crash_flag=False,
+                model_2_spoof_flag=mb_res['is_misbehavior'],
+                device_id=vid,
+                speed_kmh=sos_features.get('speed_kmh', payload.get('speed', 0.0)),
+            )
+            sos_res = self.trust_scorer.score(sos_input)
+            if sos_res.is_genuine:
                 tier = PriorityTier.TIER_3_CIVILIAN_SOS
-                confidence = sos_res['confidence']
+                confidence = sos_res.final_score
         else:
             # Check for crash
             imu = np.array(payload['imu_data'])

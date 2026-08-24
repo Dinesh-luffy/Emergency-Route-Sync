@@ -53,3 +53,16 @@ Thumbs.db
 # Environment variables
 .env
 .env.local
+
+# Documents
+*.ppt
+*.pptx
+*.pdf
+*.doc
+*.docx
+
+# Large datasets and media
+*.mp4
+*.csv
+UAH-DRIVESET-v1/
+data/
